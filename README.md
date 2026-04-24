@@ -26,7 +26,7 @@ Built with Rust + GTK4 + libadwaita.
 ## Quick Install
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/continuum.git
+git clone https://github.com/dilaferaw/continuum.git
 cd continuum
 ./install.sh
 ```
