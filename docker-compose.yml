@@ -1,0 +1,28 @@
+version: "3.9"
+
+services:
+  # Run the core unit tests
+  test:
+    build:
+      context: .
+      target: builder
+    command: cargo test -p tv-library-core --color always
+    volumes:
+      - cargo-cache:/usr/local/cargo/registry
+      - target-cache:/app/target
+
+  # Scan a folder (mount your video folder as /videos)
+  scan:
+    build:
+      context: .
+      target: runtime
+    command: scan /videos
+    volumes:
+      - ${VIDEO_DIR:-~/Videos}:/videos:ro
+      - ${HOME:-~}:/data
+    environment:
+      - HOME=/data
+
+volumes:
+  cargo-cache:
+  target-cache:
