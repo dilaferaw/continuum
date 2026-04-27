@@ -17,7 +17,12 @@ regex.workspace = true
 walkdir.workspace = true
 chrono.workspace = true
 dirs = "5"
+unicode-normalization = "0.1"
 
 [[bin]]
 name = "scan"
 path = "src/bin/scan.rs"
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"

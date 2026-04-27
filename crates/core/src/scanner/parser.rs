@@ -1,4 +1,5 @@
 use regex::Regex;
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum VideoType {
@@ -33,7 +34,7 @@ impl ParsedVideo {
 }
 
 pub fn parse_filename(filename: &str) -> Option<ParsedVideo> {
-    let name = strip_extension(filename);
+    let name = strip_extension(filename).nfc().collect::<String>();
     let quality = extract_quality(&name);
     let source  = extract_source(&name);
     let year    = extract_year(&name);
@@ -41,7 +42,7 @@ pub fn parse_filename(filename: &str) -> Option<ParsedVideo> {
     if let Some(video_type) = try_parse_episode(&name) {
         return Some(ParsedVideo { video_type, year, quality, source });
     }
-    if let Some(video_type) = try_parse_movie(&name, year) {
+    if let Some(video_type) = try_parse_movie(&name, year).or_else(|| try_parse_fallback_movie(&name)) {
         return Some(ParsedVideo { video_type, year, quality, source });
     }
     None
@@ -102,6 +103,13 @@ fn try_parse_movie(name: &str, year: Option<i32>) -> Option<VideoType> {
         return Some(VideoType::Movie { title });
     }
     None
+}
+
+fn try_parse_fallback_movie(name: &str) -> Option<VideoType> {
+    if is_episode_pattern(name) { return None; }
+    let title = clean_show_title(name);
+    if title.is_empty() { return None; }
+    Some(VideoType::Movie { title })
 }
 
 fn is_episode_pattern(name: &str) -> bool {
@@ -266,5 +274,32 @@ mod tests {
         let r = parse_filename("Marty.Supreme.2025.720p.WEBRip.x264.AAC-YouthTrendx.mkv").unwrap();
         assert!(r.is_movie());
         if let VideoType::Movie { title } = r.video_type { assert_eq!(title, "Marty Supreme"); }
+    }
+
+    #[test]
+    fn test_amharic_filename() {
+        let r = parse_filename("ፍቅር እስከ መቃብር.mkv").unwrap();
+        assert!(r.is_movie());
+        if let VideoType::Movie { title } = r.video_type { assert!(!title.is_empty()); }
+    }
+
+    #[test]
+    fn test_arabic_filename() {
+        let r = parse_filename("مسلسل الاختيار.mkv").unwrap();
+        assert!(r.is_movie());
+        if let VideoType::Movie { title } = r.video_type { assert!(!title.is_empty()); }
+    }
+
+    #[test]
+    fn test_no_year_no_episode_pattern() {
+        let r = parse_filename("Some Random Movie.mkv").unwrap();
+        assert!(r.is_movie());
+        if let VideoType::Movie { title } = r.video_type { assert_eq!(title, "Some Random Movie"); }
+    }
+
+    #[test]
+    fn test_episode_takes_priority_over_fallback() {
+        let r = parse_filename("Breaking Bad S01E01.mkv").unwrap();
+        assert!(r.is_episode());
     }
 }

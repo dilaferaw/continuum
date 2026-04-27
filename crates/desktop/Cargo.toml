@@ -7,6 +7,7 @@ edition.workspace = true
 tv-library-core = { path = "../core" }
 gtk = { package = "gtk4", version = "0.9" }
 adw = { package = "libadwaita", version = "0.7", features = ["v1_5"] }
+gdk-pixbuf = "0.20"
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

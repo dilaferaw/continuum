@@ -4,22 +4,45 @@ use gtk::glib;
 use std::rc::Rc;
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use tv_library_core::database::{
     init_database, ShowRepository, EpisodeRepository,
-    WatchProgressRepository, WatchProgressData,
+    WatchProgressRepository, WatchProgressData, WatchSessionRepository, PreferencesRepository,
 };
 use tv_library_core::models::episode::MediaType;
 use tv_library_core::models::{Show, Episode};
-use tv_library_core::scanner::{scan_directory, parse_filename};
+use tv_library_core::scanner::{scan_directory, parse_filename, scan_directory_with_progress, ScanProgressEvent};
 use tv_library_core::scanner::parser::VideoType;
 use tv_library_core::metadata::extract_metadata;
+use tv_library_core::playback::mpv_path::resolve_mpv;
+
+extern crate gdk_pixbuf;
+
+mod ui;
+use ui::sidebar::{rebuild_sidebar, rebuild_sidebar_with_registry, ThumbnailRegistry};
+use ui::dashboard::populate_dashboard;
 
 fn get_db_path() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/root".to_string()))
         .join("tv-library.db")
+}
+
+/// Persist a single key/value preference to the database.
+fn save_pref(db_path: &PathBuf, key: &str, value: &str) {
+    if let Ok(conn) = init_database(db_path) {
+        let _ = PreferencesRepository::new(&conn).set(key, value);
+    }
+}
+
+/// Apply a ThemePref to the libadwaita StyleManager (task 10.2).
+fn apply_theme(pref: &ThemePref) {
+    let scheme = match pref {
+        ThemePref::System => adw::ColorScheme::Default,
+        ThemePref::Light  => adw::ColorScheme::ForceLight,
+        ThemePref::Dark   => adw::ColorScheme::ForceDark,
+    };
+    adw::StyleManager::default().set_color_scheme(scheme);
 }
 
 fn fmt_dur(secs: i32) -> String {
@@ -57,6 +80,14 @@ enum PlaybackDone {
     Accidental     { episode_id: i64, show_id: i64, show_title: String },
 }
 
+#[derive(Debug)]
+enum BackgroundMsg {
+    ScanProgress { processed: usize, total: usize, skipped: usize },
+    ScanDone,
+    PlaybackDone(PlaybackDone),
+    ThumbnailReady { episode_id: i64, path: PathBuf },
+}
+
 fn play_episode_async(
     file_path:  String,
     start_pos:  Option<i32>,
@@ -65,8 +96,13 @@ fn play_episode_async(
     show_title: String,
     duration:   i32,
     db_path:    PathBuf,
-    sender:     std::sync::mpsc::SyncSender<PlaybackDone>,
+    sender:     std::sync::mpsc::SyncSender<BackgroundMsg>,
 ) {
+    // Begin watch session before spawning the thread (task 8.1)
+    let session_id: Option<i64> = init_database(&db_path).ok().and_then(|conn| {
+        WatchSessionRepository::new(&conn).begin_session(episode_id).ok()
+    });
+
     std::thread::spawn(move || {
         let watch_dir = "/tmp/continuum-mpv";
         if let Ok(entries) = std::fs::read_dir(watch_dir) {
@@ -74,7 +110,7 @@ fn play_episode_async(
         }
         std::fs::create_dir_all(watch_dir).ok();
 
-        let mut cmd = std::process::Command::new("mpv");
+        let mut cmd = std::process::Command::new(resolve_mpv());
         cmd.arg(&file_path);
         cmd.arg("--save-position-on-quit");
         cmd.arg(format!("--watch-later-dir={}", watch_dir));
@@ -87,6 +123,10 @@ fn play_episode_async(
                 if let Ok(conn) = init_database(&db_path) {
                     let prog = WatchProgressRepository::new(&conn);
                     let _ = prog.save_progress(episode_id, duration, true);
+                    // End session as completed (task 8.2)
+                    if let Some(sid) = session_id {
+                        let _ = WatchSessionRepository::new(&conn).end_session(sid, true);
+                    }
                 }
                 PlaybackDone::LikelyFinished { episode_id, show_id, show_title, position: duration, duration }
             }
@@ -97,24 +137,36 @@ fn play_episode_async(
                     if let Ok(conn) = init_database(&db_path) {
                         let prog = WatchProgressRepository::new(&conn);
                         let _ = prog.save_progress(episode_id, pos, false);
+                        // End session as not completed (task 8.2)
+                        if let Some(sid) = session_id {
+                            let _ = WatchSessionRepository::new(&conn).end_session(sid, false);
+                        }
                     }
                     PlaybackDone::Accidental { episode_id, show_id, show_title }
                 } else if pct >= 85 {
                     if let Ok(conn) = init_database(&db_path) {
                         let prog = WatchProgressRepository::new(&conn);
                         let _ = prog.save_progress(episode_id, pos, false);
+                        // End session as completed (task 8.2)
+                        if let Some(sid) = session_id {
+                            let _ = WatchSessionRepository::new(&conn).end_session(sid, true);
+                        }
                     }
                     PlaybackDone::LikelyFinished { episode_id, show_id, show_title, position: pos, duration }
                 } else {
                     if let Ok(conn) = init_database(&db_path) {
                         let prog = WatchProgressRepository::new(&conn);
                         let _ = prog.save_progress(episode_id, pos, false);
+                        // End session as not completed (task 8.2)
+                        if let Some(sid) = session_id {
+                            let _ = WatchSessionRepository::new(&conn).end_session(sid, false);
+                        }
                     }
                     PlaybackDone::Paused { episode_id, show_id, show_title }
                 }
             }
         };
-        let _ = sender.send(msg);
+        let _ = sender.send(BackgroundMsg::PlaybackDone(msg));
     });
 }
 
@@ -268,7 +320,7 @@ fn do_play(
     duration:   i32,
     db_path:    Rc<PathBuf>,
     window:     adw::ApplicationWindow,
-    sender:     std::sync::mpsc::SyncSender<PlaybackDone>,
+    sender:     std::sync::mpsc::SyncSender<BackgroundMsg>,
 ) {
     if has_prog {
         let dialog = adw::MessageDialog::new(
@@ -304,7 +356,7 @@ fn check_and_play(
     duration:     i32,
     db_path:      Rc<PathBuf>,
     window:       adw::ApplicationWindow,
-    sender:       std::sync::mpsc::SyncSender<PlaybackDone>,
+    sender:       std::sync::mpsc::SyncSender<BackgroundMsg>,
     has_progress: bool,
     saved_pos:    i32,
 ) {
@@ -374,11 +426,82 @@ fn check_and_play(
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum ActiveView { Library, Dashboard, Favorites, History }
+
+#[derive(Clone, Debug, PartialEq)]
+enum Layout { List, Grid }
+
+#[derive(Clone, Debug, PartialEq)]
+enum MovieSort { NameAsc, NameDesc, SizeDesc, SizeAsc, DurationDesc, DurationAsc, QualityDesc, DateAdded }
+
+#[derive(Clone, Debug, PartialEq)]
+enum ThemePref { System, Light, Dark }
+
+impl MovieSort {
+    fn from_str(s: &str) -> Self {
+        match s {
+            "name_desc"     => MovieSort::NameDesc,
+            "size_desc"     => MovieSort::SizeDesc,
+            "size_asc"      => MovieSort::SizeAsc,
+            "duration_desc" => MovieSort::DurationDesc,
+            "duration_asc"  => MovieSort::DurationAsc,
+            "quality_desc"  => MovieSort::QualityDesc,
+            "date_added"    => MovieSort::DateAdded,
+            _               => MovieSort::NameAsc,
+        }
+    }
+    fn to_str(&self) -> &'static str {
+        match self {
+            MovieSort::NameAsc      => "name_asc",
+            MovieSort::NameDesc     => "name_desc",
+            MovieSort::SizeDesc     => "size_desc",
+            MovieSort::SizeAsc      => "size_asc",
+            MovieSort::DurationDesc => "duration_desc",
+            MovieSort::DurationAsc  => "duration_asc",
+            MovieSort::QualityDesc  => "quality_desc",
+            MovieSort::DateAdded    => "date_added",
+        }
+    }
+}
+
+impl ThemePref {
+    fn from_str(s: &str) -> Self {
+        match s {
+            "light" => ThemePref::Light,
+            "dark"  => ThemePref::Dark,
+            _       => ThemePref::System,
+        }
+    }
+    fn to_str(&self) -> &'static str {
+        match self {
+            ThemePref::System => "system",
+            ThemePref::Light  => "light",
+            ThemePref::Dark   => "dark",
+        }
+    }
+}
+
+impl Layout {
+    fn from_str(s: &str) -> Self {
+        match s { "grid" => Layout::Grid, _ => Layout::List }
+    }
+    fn to_str(&self) -> &'static str {
+        match self { Layout::List => "list", Layout::Grid => "grid" }
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
     current_show_id:    Option<i64>,
     current_show_title: Option<String>,
     highlight_ep_id:    Option<i64>,
+    // v2 additions
+    active_view:        ActiveView,
+    layout:             Layout,
+    movie_sort:         MovieSort,
+    theme:              ThemePref,
+    current_session_id: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -431,7 +554,7 @@ fn populate_episode_panel(
     detail_subtitle: &gtk::Label,
     db_path:         &Rc<PathBuf>,
     window:          &adw::ApplicationWindow,
-    sender:          &std::sync::mpsc::SyncSender<PlaybackDone>,
+    sender:          &std::sync::mpsc::SyncSender<BackgroundMsg>,
     state:           &Rc<RefCell<AppState>>,
 ) {
     {
@@ -477,7 +600,14 @@ fn populate_episode_panel(
         for ep in eps {
             let ep_id = ep.id.unwrap_or(0);
             let prog  = prog_repo.get_progress(ep_id).ok().flatten().unwrap_or(WatchProgressData {
-                position_seconds: 0, completed: false, rating: None, last_watched_at: 0,
+                position_seconds: 0,
+                completed: false,
+                rating: None,
+                last_watched_at: 0,
+                first_watched_at: None,
+                flagged: false,
+                favorited: false,
+                file_deleted: false,
             });
             let pos       = prog.position_seconds;
             let completed = prog.completed;
@@ -573,166 +703,18 @@ fn populate_episode_panel(
     }
 }
 
-struct SidebarSection { container: gtk::Box, list: gtk::ListBox }
-
-fn make_section(label: &str, max_visible: usize, items: Vec<adw::ActionRow>) -> SidebarSection {
-    let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    let hdr = gtk::Label::new(Some(label));
-    hdr.add_css_class("caption-heading");
-    hdr.set_halign(gtk::Align::Start);
-    hdr.set_margin_top(12); hdr.set_margin_bottom(4); hdr.set_margin_start(12);
-    container.append(&hdr);
-
-    let list = gtk::ListBox::new();
-    list.set_selection_mode(gtk::SelectionMode::Single);
-    list.add_css_class("navigation-sidebar");
-
-    let total = items.len();
-    for (i, row) in items.into_iter().enumerate() {
-        row.set_visible(i < max_visible);
-        list.append(&row);
-    }
-    container.append(&list);
-
-    if total == 0 {
-        let lbl = gtk::Label::new(Some("Nothing here yet"));
-        lbl.add_css_class("dim-label");
-        lbl.set_halign(gtk::Align::Start);
-        lbl.set_margin_start(12); lbl.set_margin_top(4);
-        container.append(&lbl);
-    } else if total > max_visible {
-        let remaining = total - max_visible;
-        let btn = gtk::Button::with_label(&format!("Show {} more\u{2026}", remaining));
-        btn.add_css_class("flat");
-        btn.set_halign(gtk::Align::Start);
-        btn.set_margin_start(8);
-        let list_c = list.clone();
-        let btn_c  = btn.clone();
-        btn.connect_clicked(move |_| {
-            let mut child = list_c.first_child();
-            while let Some(c) = child { c.set_visible(true); child = c.next_sibling(); }
-            btn_c.set_visible(false);
-        });
-        container.append(&btn);
-    }
-    SidebarSection { container, list }
-}
-
-fn rebuild_sidebar(
-    sidebar:      &gtk::Box,
-    db_path:      &Rc<PathBuf>,
-    ep_list:      &gtk::ListBox,
-    detail_title: &gtk::Label,
-    detail_sub:   &gtk::Label,
-    window:       &adw::ApplicationWindow,
-    sender:       &std::sync::mpsc::SyncSender<PlaybackDone>,
-    state:        &Rc<RefCell<AppState>>,
-) {
-    while let Some(child) = sidebar.first_child() { sidebar.remove(&child); }
-
-    let entries    = Rc::new(load_entries(db_path));
-    let title_map: Rc<HashMap<i64, String>> = Rc::new(
-        entries.iter().map(|e| (e.show.id.unwrap(), e.show.title.clone())).collect()
-    );
-
-    let continue_rows: Vec<adw::ActionRow> = entries.iter()
-        .filter(|e| e.in_progress_ep.is_some() && !e.is_fully_watched)
-        .map(|e| {
-            let (_, pos) = e.in_progress_ep.unwrap();
-            adw::ActionRow::builder().title(&format!("\u{25B6} {}", e.show.title))
-                .subtitle(&format!("Stopped at {}", fmt_dur(pos))).activatable(true).build()
-        }).collect();
-
-    let finished_rows: Vec<adw::ActionRow> = entries.iter()
-        .filter(|e| e.is_fully_watched)
-        .map(|e| {
-            let r = e.show_rating.map(|r| format!("  \u{2605}{:.1}/10", r)).unwrap_or_default();
-            adw::ActionRow::builder().title(&format!("\u{2705} {}", e.show.title))
-                .subtitle(&format!("Finished{}", r)).activatable(true).build()
-        }).collect();
-
-    let tv_rows: Vec<adw::ActionRow> = entries.iter()
-        .filter(|e| !e.is_movie)
-        .map(|e| {
-            let r = e.show_rating.map(|r| format!("  \u{2605}{:.1}/10", r)).unwrap_or_default();
-            adw::ActionRow::builder().title(&format!("\u{1F4FA} {}", e.show.title))
-                .subtitle(&format!("{} season(s) \u{2022} {} eps{}", e.season_count, e.ep_count, r))
-                .activatable(true).build()
-        }).collect();
-
-    let movie_rows: Vec<adw::ActionRow> = entries.iter()
-        .filter(|e| e.is_movie)
-        .map(|e| {
-            let dur = e.duration_min.map(|m| format!("{}m", m)).unwrap_or("?".to_string());
-            let q   = e.quality.as_deref().unwrap_or("?");
-            let r   = e.show_rating.map(|r| format!("  \u{2605}{:.1}/10", r)).unwrap_or_default();
-            adw::ActionRow::builder().title(&format!("\u{1F3AC} {}", e.show.title))
-                .subtitle(&format!("{} \u{2022} {}{}", dur, q, r)).activatable(true).build()
-        }).collect();
-
-    let continue_ids: Rc<Vec<(i64, Option<i64>)>> = Rc::new(
-        entries.iter().filter(|e| e.in_progress_ep.is_some() && !e.is_fully_watched)
-            .map(|e| (e.show.id.unwrap(), e.in_progress_ep.map(|(id, _)| id))).collect()
-    );
-    let finished_ids: Rc<Vec<i64>> = Rc::new(
-        entries.iter().filter(|e| e.is_fully_watched).map(|e| e.show.id.unwrap()).collect()
-    );
-    let tv_ids: Rc<Vec<i64>> = Rc::new(
-        entries.iter().filter(|e| !e.is_movie).map(|e| e.show.id.unwrap()).collect()
-    );
-    let movie_ids: Rc<Vec<i64>> = Rc::new(
-        entries.iter().filter(|e| e.is_movie).map(|e| e.show.id.unwrap()).collect()
-    );
-
-    let sec_continue = make_section("Continue Watching", 3, continue_rows);
-    let sec_finished = make_section("Finished",          3, finished_rows);
-    let sec_tv       = make_section("TV Shows",         10, tv_rows);
-    let sec_movies   = make_section("Single Movies",    10, movie_rows);
-
-    sidebar.append(&sec_continue.container);
-    sidebar.append(&sec_finished.container);
-    sidebar.append(&sec_tv.container);
-    sidebar.append(&sec_movies.container);
-
-    fn visible_idx(list: &gtk::ListBox, target: &gtk::ListBoxRow) -> usize {
-        let mut idx = 0;
-        let mut child = list.first_child();
-        while let Some(c) = child {
-            if let Ok(row) = c.clone().downcast::<gtk::ListBoxRow>() {
-                if row.is_visible() { if &row == target { return idx; } idx += 1; }
-            }
-            child = c.next_sibling();
-        }
-        idx
-    }
-
-    macro_rules! wire {
-        ($sec:expr, $ids:expr, $get:expr) => {{
-            let list   = $sec.list.clone();
-            let ep_l   = ep_list.clone();
-            let dt     = detail_title.clone();
-            let ds     = detail_sub.clone();
-            let db     = db_path.clone();
-            let ids    = $ids.clone();
-            let titles = title_map.clone();
-            let win    = window.clone();
-            let send   = sender.clone();
-            let state  = state.clone();
-            $sec.list.connect_row_activated(move |_, row| {
-                let i = visible_idx(&list, row);
-                if let Some(entry) = ids.get(i) {
-                    let (show_id, highlight) = $get(entry);
-                    let title = titles.get(&show_id).cloned().unwrap_or_default();
-                    populate_episode_panel(show_id, title, highlight, &ep_l, &dt, &ds, &db, &win, &send, &state);
-                }
-            });
-        }};
-    }
-
-    wire!(sec_continue, continue_ids, |v: &(i64, Option<i64>)| *v);
-    wire!(sec_finished, finished_ids, |v: &i64| (*v, None));
-    wire!(sec_tv,       tv_ids,       |v: &i64| (*v, None));
-    wire!(sec_movies,   movie_ids,    |v: &i64| (*v, None));
+/// Task 19.1 — show the About dialog using adw::AboutWindow.
+fn show_about(window: &adw::ApplicationWindow) {
+    let about = adw::AboutWindow::builder()
+        .application_name("Continuum")
+        .version(env!("CARGO_PKG_VERSION"))
+        .license_type(gtk::License::Gpl30)
+        .developer_name("dilaferaw")
+        .website("https://github.com/dilaferaw/continuum")
+        .transient_for(window)
+        .modal(true)
+        .build();
+    about.present();
 }
 
 fn main() -> glib::ExitCode {
@@ -745,9 +727,26 @@ fn build_ui(app: &adw::Application) {
     let db_path = Rc::new(get_db_path());
     let state: Rc<RefCell<AppState>> = Rc::new(RefCell::new(AppState {
         current_show_id: None, current_show_title: None, highlight_ep_id: None,
+        active_view: ActiveView::Library,
+        layout:      Layout::List,
+        movie_sort:  MovieSort::NameAsc,
+        theme:       ThemePref::System,
+        current_session_id: None,
     }));
 
-    let (sender, receiver) = std::sync::mpsc::sync_channel::<PlaybackDone>(8);
+    // Task 9.2 — load persisted preferences and populate AppState
+    if let Ok(conn) = init_database(&*db_path) {
+        let prefs = PreferencesRepository::new(&conn);
+        let mut s = state.borrow_mut();
+        if let Ok(Some(v)) = prefs.get("theme")      { s.theme      = ThemePref::from_str(&v); }
+        if let Ok(Some(v)) = prefs.get("layout")     { s.layout     = Layout::from_str(&v); }
+        if let Ok(Some(v)) = prefs.get("movie_sort") { s.movie_sort = MovieSort::from_str(&v); }
+    }
+
+    // Apply the loaded theme immediately (task 10.2 / 10.3)
+    apply_theme(&state.borrow().theme);
+
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<BackgroundMsg>(8);
     let receiver = Arc::new(Mutex::new(receiver));
 
     let header  = adw::HeaderBar::new();
@@ -758,6 +757,58 @@ fn build_ui(app: &adw::Application) {
     let scan_btn = gtk::Button::with_label("+ Scan Folder");
     scan_btn.add_css_class("suggested-action");
     header.pack_start(&scan_btn);
+
+    // Task 10.1 — theme toggle MenuButton in the header bar
+    let theme_menu = gtk::MenuButton::new();
+    theme_menu.set_icon_name("display-brightness-symbolic");
+    theme_menu.set_tooltip_text(Some("Theme"));
+
+    let theme_popover = gtk::Popover::new();
+    let theme_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    theme_box.set_margin_top(4); theme_box.set_margin_bottom(4);
+    theme_box.set_margin_start(4); theme_box.set_margin_end(4);
+
+    for (label, pref) in [("System Default", ThemePref::System), ("Light", ThemePref::Light), ("Dark", ThemePref::Dark)] {
+        let btn = gtk::Button::with_label(label);
+        btn.add_css_class("flat");
+        let db_t    = db_path.clone();
+        let state_t = state.clone();
+        let pop_t   = theme_popover.clone();
+        btn.connect_clicked(move |_| {
+            // Task 10.2 / 10.3 — apply and persist
+            apply_theme(&pref);
+            state_t.borrow_mut().theme = pref.clone();
+            save_pref(&db_t, "theme", pref.to_str());
+            pop_t.popdown();
+        });
+        theme_box.append(&btn);
+    }
+    theme_popover.set_child(Some(&theme_box));
+    theme_menu.set_popover(Some(&theme_popover));
+    header.pack_end(&theme_menu);
+
+    // Task 18.6 — Dashboard button in the header bar
+    let dash_btn = gtk::Button::from_icon_name("org.gnome.Charts-symbolic");
+    dash_btn.set_tooltip_text(Some("Dashboard"));
+    dash_btn.add_css_class("flat");
+    header.pack_end(&dash_btn);
+
+    // Task 19.2 — App menu button (hamburger) for About dialog
+    let app_menu_btn = gtk::MenuButton::new();
+    app_menu_btn.set_icon_name("open-menu-symbolic");
+    app_menu_btn.set_tooltip_text(Some("Menu"));
+
+    let app_menu_popover = gtk::Popover::new();
+    let app_menu_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    app_menu_box.set_margin_top(4); app_menu_box.set_margin_bottom(4);
+    app_menu_box.set_margin_start(4); app_menu_box.set_margin_end(4);
+    // "About" button — wired after window is created below
+    let about_btn = gtk::Button::with_label("About Continuum");
+    about_btn.add_css_class("flat");
+    app_menu_box.append(&about_btn);
+    app_menu_popover.set_child(Some(&app_menu_box));
+    app_menu_btn.set_popover(Some(&app_menu_popover));
+    header.pack_end(&app_menu_btn);
 
     let detail_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
     detail_box.set_margin_top(12); detail_box.set_margin_bottom(12);
@@ -782,6 +833,17 @@ fn build_ui(app: &adw::Application) {
     ep_scroll.set_vexpand(true);
     detail_box.append(&ep_scroll);
 
+    // Task 18.6 — wire Dashboard button click handler
+    {
+        let ep_l  = ep_list.clone();
+        let dt    = detail_title.clone();
+        let ds    = detail_sub.clone();
+        let db    = db_path.clone();
+        dash_btn.connect_clicked(move |_| {
+            populate_dashboard(&ep_l, &dt, &ds, &db);
+        });
+    }
+
     let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let sidebar_rc = Rc::new(sidebar.clone());
 
@@ -803,6 +865,29 @@ fn build_ui(app: &adw::Application) {
     root.append(&header);
     root.append(&paned);
 
+    // Scan progress UI (task 7.1)
+    let progress_revealer = Rc::new(gtk::Revealer::new());
+    progress_revealer.set_reveal_child(false);
+    progress_revealer.set_transition_type(gtk::RevealerTransitionType::SlideUp);
+    
+    let progress_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    progress_box.set_margin_top(8);
+    progress_box.set_margin_bottom(8);
+    progress_box.set_margin_start(12);
+    progress_box.set_margin_end(12);
+    
+    let progress_bar = Rc::new(gtk::ProgressBar::new());
+    progress_bar.set_show_text(false);
+    progress_box.append(&*progress_bar);
+    
+    let progress_label = Rc::new(gtk::Label::new(Some("Scanning...")));
+    progress_label.set_halign(gtk::Align::Start);
+    progress_label.add_css_class("dim-label");
+    progress_box.append(&*progress_label);
+    
+    progress_revealer.set_child(Some(&progress_box));
+    root.append(&*progress_revealer);
+
     let window = adw::ApplicationWindow::builder()
         .application(app).title("Continuum")
         .default_width(960).default_height(640)
@@ -810,31 +895,38 @@ fn build_ui(app: &adw::Application) {
 
     rebuild_sidebar(&sidebar, &db_path, &ep_list, &detail_title, &detail_sub, &window, &sender, &state);
 
+    // Task 15.2 — thumbnail image registry: episode_id → gtk::Image
+    let thumb_registry: ThumbnailRegistry = Rc::new(RefCell::new(std::collections::HashMap::new()));
+
     {
-        let ep_l      = ep_list.clone();
-        let dt        = detail_title.clone();
-        let ds        = detail_sub.clone();
-        let db        = db_path.clone();
-        let win       = window.clone();
-        let send      = sender.clone();
-        let state_c   = state.clone();
-        let sidebar_c = sidebar_rc.clone();
-        let recv      = receiver.clone();
+        let ep_l        = ep_list.clone();
+        let dt          = detail_title.clone();
+        let ds          = detail_sub.clone();
+        let db          = db_path.clone();
+        let win         = window.clone();
+        let send        = sender.clone();
+        let state_c     = state.clone();
+        let sidebar_c   = sidebar_rc.clone();
+        let recv        = receiver.clone();
+        let revealer_c  = progress_revealer.clone();
+        let pbar_c      = progress_bar.clone();
+        let plabel_c    = progress_label.clone();
+        let registry_c  = thumb_registry.clone();
 
         glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
             loop {
                 let msg = recv.lock().unwrap().try_recv().ok();
                 match msg {
                     None => break,
-                    Some(PlaybackDone::Accidental { episode_id, show_id, show_title }) => {
+                    Some(BackgroundMsg::PlaybackDone(PlaybackDone::Accidental { episode_id, show_id, show_title })) => {
                         rebuild_sidebar(&sidebar_c, &db, &ep_l, &dt, &ds, &win, &send, &state_c);
                         populate_episode_panel(show_id, show_title, Some(episode_id), &ep_l, &dt, &ds, &db, &win, &send, &state_c);
                     }
-                    Some(PlaybackDone::Paused { episode_id, show_id, show_title }) => {
+                    Some(BackgroundMsg::PlaybackDone(PlaybackDone::Paused { episode_id, show_id, show_title })) => {
                         rebuild_sidebar(&sidebar_c, &db, &ep_l, &dt, &ds, &win, &send, &state_c);
                         populate_episode_panel(show_id, show_title, Some(episode_id), &ep_l, &dt, &ds, &db, &win, &send, &state_c);
                     }
-                    Some(PlaybackDone::LikelyFinished { episode_id, show_id, show_title, position, duration }) => {
+                    Some(BackgroundMsg::PlaybackDone(PlaybackDone::LikelyFinished { episode_id, show_id, show_title, position, duration })) => {
                         let ep_l2    = ep_l.clone(); let dt2 = dt.clone(); let ds2 = ds.clone();
                         let db2      = db.clone();   let win2 = win.clone(); let send2 = send.clone();
                         let state2   = state_c.clone(); let sidebar2 = sidebar_c.clone();
@@ -846,6 +938,53 @@ fn build_ui(app: &adw::Application) {
                             }),
                         );
                     }
+                    Some(BackgroundMsg::ScanProgress { processed, total, skipped }) => {
+                        // Reveal the progress bar on first message
+                        revealer_c.set_reveal_child(true);
+                        // Update fraction
+                        let fraction = if total > 0 { processed as f64 / total as f64 } else { 0.0 };
+                        pbar_c.set_fraction(fraction.min(1.0));
+                        // Update label: "Scanning… 47 / 312 (265 unchanged)"
+                        let unchanged = skipped;
+                        plabel_c.set_text(&format!(
+                            "Scanning\u{2026} {} / {} ({} unchanged)",
+                            processed, total, unchanged
+                        ));
+                        // Keep GTK main loop responsive — the 250ms poll handles this naturally
+                    }
+                    Some(BackgroundMsg::ScanDone) => {
+                        // Hide the progress bar and refresh the sidebar
+                        revealer_c.set_reveal_child(false);
+                        pbar_c.set_fraction(0.0);
+                        plabel_c.set_text("Scanning\u{2026}");
+                        rebuild_sidebar_with_registry(&sidebar_c, &db, &ep_l, &dt, &ds, &win, &send, &state_c, &registry_c);
+
+                        // Task 15.1 — spawn thumbnail extraction thread
+                        let db_thumb  = (*db).clone();
+                        let send_thumb = send.clone();
+                        std::thread::spawn(move || {
+                            let Ok(conn) = init_database(&db_thumb) else { return; };
+                            let ep_repo = EpisodeRepository::new(&conn);
+                            let episodes = ep_repo.get_without_thumbnails().unwrap_or_default();
+                            for (ep_id, file_path, duration) in episodes {
+                                if let Ok(path) = tv_library_core::thumbnail::extract_thumbnail(
+                                    std::path::Path::new(&file_path), ep_id, duration,
+                                ) {
+                                    // Update DB
+                                    let _ = ep_repo.set_thumbnail_path(ep_id, &path.to_string_lossy());
+                                    let _ = send_thumb.send(BackgroundMsg::ThumbnailReady { episode_id: ep_id, path });
+                                }
+                            }
+                        });
+                    }
+                    Some(BackgroundMsg::ThumbnailReady { episode_id, path }) => {
+                        // Task 15.2 — look up the registered gtk::Image and update it
+                        if let Ok(pb) = gdk_pixbuf::Pixbuf::from_file_at_scale(&path, 48, 48, true) {
+                            if let Some(img) = registry_c.borrow().get(&episode_id) {
+                                img.set_from_pixbuf(Some(&pb));
+                            }
+                        }
+                    }
                 }
             }
             glib::ControlFlow::Continue
@@ -855,12 +994,7 @@ fn build_ui(app: &adw::Application) {
     {
         let db        = db_path.clone();
         let win       = window.clone();
-        let ep_l      = ep_list.clone();
-        let dt        = detail_title.clone();
-        let ds        = detail_sub.clone();
         let send      = sender.clone();
-        let state_c   = state.clone();
-        let sidebar_c = sidebar_rc.clone();
 
         scan_btn.connect_clicked(move |_| {
             #[allow(deprecated)]
@@ -869,21 +1003,55 @@ fn build_ui(app: &adw::Application) {
                 gtk::FileChooserAction::SelectFolder,
                 &[("Cancel", gtk::ResponseType::Cancel), ("Scan", gtk::ResponseType::Accept)],
             );
-            let db2 = db.clone(); let ep_l2 = ep_l.clone(); let dt2 = dt.clone();
-            let ds2 = ds.clone(); let win2 = win.clone(); let send2 = send.clone();
-            let state2 = state_c.clone(); let sidebar2 = sidebar_c.clone();
+            let db2 = db.clone(); let send2 = send.clone();
             dialog.connect_response(move |d, resp| {
                 if resp == gtk::ResponseType::Accept {
                     if let Some(f) = d.file() {
                         if let Some(path) = f.path() {
-                            run_scan(&path, &db2);
-                            rebuild_sidebar(&sidebar2, &db2, &ep_l2, &dt2, &ds2, &win2, &send2, &state2);
+                            let path_clone = path.clone();
+                            let db_clone = (*db2).clone(); // Clone the PathBuf out of Rc
+                            let sender_clone = send2.clone();
+                            
+                            // Spawn scan on background thread
+                            std::thread::spawn(move || {
+                                if let Ok(conn) = init_database(&db_clone) {
+                                    let _ = scan_directory_with_progress(&path_clone, &conn, |event| {
+                                        match event {
+                                            ScanProgressEvent::Total(total) => {
+                                                let _ = sender_clone.send(BackgroundMsg::ScanProgress {
+                                                    processed: 0,
+                                                    total,
+                                                    skipped: 0,
+                                                });
+                                            }
+                                            ScanProgressEvent::Progress { processed, total, skipped } => {
+                                                let _ = sender_clone.send(BackgroundMsg::ScanProgress {
+                                                    processed,
+                                                    total,
+                                                    skipped,
+                                                });
+                                            }
+                                        }
+                                    });
+                                    let _ = sender_clone.send(BackgroundMsg::ScanDone);
+                                }
+                            });
                         }
                     }
                 }
                 d.close();
             });
             dialog.present();
+        });
+    }
+
+    // Task 19.2 — wire About button now that window exists
+    {
+        let win_a = window.clone();
+        let pop_a = app_menu_popover.clone();
+        about_btn.connect_clicked(move |_| {
+            pop_a.popdown();
+            show_about(&win_a);
         });
     }
 
